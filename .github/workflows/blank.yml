@@ -1,0 +1,103 @@
+name: Instagram'ga video joylash
+
+on:
+  # Qo'lda ishga tushirish (video havolasi va izoh bilan)
+  workflow_dispatch:
+    inputs:
+      video_url:
+        description: "Videoning ochiq (public) to'g'ridan-to'g'ri havolasi (.mp4)"
+        required: true
+        type: string
+      caption:
+        description: "Video izohi (caption)"
+        required: false
+        default: ""
+        type: string
+  # Jadval bo'yicha: har kuni 09:00 UTC (Toshkent vaqti bilan 14:00)
+  schedule:
+    - cron: "0 9 * * *"
+
+concurrency:
+  group: instagram-post
+  cancel-in-progress: false
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      IG_USER_ID: ${{ secrets.IG_USER_ID }}
+      IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+      # workflow_dispatch bo'lsa input, jadval bo'yicha bo'lsa repo Variables ishlatiladi
+      VIDEO_URL: ${{ github.event.inputs.video_url || vars.VIDEO_URL }}
+      CAPTION: ${{ github.event.inputs.caption || vars.CAPTION }}
+      GRAPH_API: https://graph.facebook.com/v21.0
+
+    steps:
+      - name: Kiritilgan ma'lumotlarni tekshirish
+        run: |
+          for v in IG_USER_ID IG_ACCESS_TOKEN VIDEO_URL; do
+            if [ -z "${!v}" ]; then
+              echo "::error::$v bo'sh. Secrets/Variables sozlamalarini tekshiring."
+              exit 1
+            fi
+          done
+
+      - name: Video havolasi ishlashini tekshirish
+        run: |
+          code=$(curl -sS -o /dev/null -w "%{http_code}" -L -I "$VIDEO_URL")
+          if [ "$code" != "200" ]; then
+            echo "::error::Video havolasi $code qaytardi (200 kutilgan)."
+            exit 1
+          fi
+
+      - name: Media konteyner yaratish (Reels)
+        id: container
+        run: |
+          set -euo pipefail
+          RESP=$(curl -sS -X POST "$GRAPH_API/$IG_USER_ID/media" \
+            --data-urlencode "media_type=REELS" \
+            --data-urlencode "video_url=$VIDEO_URL" \
+            --data-urlencode "caption=$CAPTION" \
+            --data-urlencode "access_token=$IG_ACCESS_TOKEN")
+          echo "$RESP" | jq 'del(.access_token)'
+          ID=$(echo "$RESP" | jq -r '.id // empty')
+          if [ -z "$ID" ]; then
+            echo "::error::Konteyner yaratilmadi."
+            exit 1
+          fi
+          echo "creation_id=$ID" >> "$GITHUB_OUTPUT"
+
+      - name: Video qayta ishlanishini kutish
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 30); do
+            RESP=$(curl -sS -G "$GRAPH_API/${{ steps.container.outputs.creation_id }}" \
+              --data-urlencode "fields=status_code,status" \
+              --data-urlencode "access_token=$IG_ACCESS_TOKEN")
+            STATUS=$(echo "$RESP" | jq -r '.status_code // "UNKNOWN"')
+            echo "[$i/30] Holat: $STATUS"
+            case "$STATUS" in
+              FINISHED) exit 0 ;;
+              ERROR|EXPIRED)
+                echo "::error::Qayta ishlash muvaffaqiyatsiz: $RESP"
+                exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "::error::Kutish vaqti tugadi."
+          exit 1
+
+      - name: Instagram'da e'lon qilish
+        run: |
+          set -euo pipefail
+          RESP=$(curl -sS -X POST "$GRAPH_API/$IG_USER_ID/media_publish" \
+            --data-urlencode "creation_id=${{ steps.container.outputs.creation_id }}" \
+            --data-urlencode "access_token=$IG_ACCESS_TOKEN")
+          echo "$RESP"
+          MEDIA_ID=$(echo "$RESP" | jq -r '.id // empty')
+          if [ -z "$MEDIA_ID" ]; then
+            echo "::error::E'lon qilinmadi."
+            exit 1
+          fi
+          echo "✅ Joylandi. Media ID: $MEDIA_ID"
